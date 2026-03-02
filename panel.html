@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Franz</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+--bg:#0d0d0f;--surface:#16161a;--border:#2a2a35;
+--accent:#4a9eff;--accent2:#ff6b35;
+--text:#e8e8f0;--text-dim:#6b6b80;--text-mid:#a0a0b8;
+--ok:#3ecf8e;--warn:#f0a000;--err:#ff4455;
+--radius:8px;--mono:"Cascadia Code","Fira Code","Consolas",monospace;
+--split-x:62%;--split-y:55%
+}
+html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;font-size:13px}
+#root{display:grid;width:100vw;height:calc(100vh - 22px);grid-template-columns:var(--split-x) 4px 1fr;grid-template-rows:var(--split-y) 4px 1fr}
+#gutter-v{grid-column:2;grid-row:1/4;background:var(--border);cursor:col-resize;transition:background .15s;z-index:10}
+#gutter-v:hover{background:var(--accent)}
+#gutter-h{grid-column:3;grid-row:2;background:var(--border);cursor:row-resize;transition:background .15s;z-index:10}
+#gutter-h:hover{background:var(--accent)}
+#cross{grid-column:2;grid-row:2;background:var(--accent);cursor:move;z-index:20;border-radius:2px}
+#pane-canvas{grid-column:1;grid-row:1/4;overflow:hidden;position:relative}
+#pane-vlm{grid-column:3;grid-row:1;overflow:hidden;display:flex;flex-direction:column}
+#pane-log{grid-column:3;grid-row:3;overflow:hidden;display:flex;flex-direction:column}
+.pane-header{display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--surface);border-bottom:1px solid var(--border);flex-shrink:0;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--text-dim)}
+.pane-header .badge{margin-left:auto;padding:1px 7px;border-radius:20px;font-size:10px;font-weight:700;letter-spacing:.04em;background:var(--border);color:var(--text-mid)}
+.pane-header .badge.ok{background:#1a3d2e;color:var(--ok)}
+.pane-header .badge.warn{background:#3d2e00;color:var(--warn)}
+.pane-header .badge.err{background:#3d0a10;color:var(--err)}
+.pane-body{flex:1;overflow:auto;padding:10px;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+#canvas-wrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#080809;position:relative}
+#canvas-stack{position:relative}
+#canvas-stack canvas{position:absolute;top:0;left:0}
+#c-base{position:relative;display:block}
+#c-overlay{pointer-events:none}
+.canvas-status{position:absolute;bottom:8px;right:10px;font-size:10px;color:var(--text-dim);font-family:var(--mono);pointer-events:none}
+#vlm-output{font-family:var(--mono);font-size:12px;line-height:1.6;color:var(--text-mid);white-space:pre-wrap;word-break:break-word}
+#log-list{font-family:var(--mono);font-size:11px;line-height:1.5;list-style:none}
+#log-list li{padding:1px 0;border-bottom:1px solid #1a1a20}
+#log-list li.info{color:var(--text-dim)}
+#log-list li.ok{color:var(--ok)}
+#log-list li.warn{color:var(--warn)}
+#log-list li.error{color:var(--err)}
+#log-list li time{color:#3a3a50;margin-right:6px}
+#statusbar{position:fixed;bottom:0;left:0;right:0;height:22px;line-height:22px;background:var(--surface);border-top:1px solid var(--border);display:flex;gap:0;font-size:11px;z-index:100}
+.sb-item{padding:0 12px;border-right:1px solid var(--border);color:var(--text-dim)}
+.sb-item span{color:var(--text-mid)}
+.sb-phase{color:var(--accent)!important}
+*{scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+</style>
+</head>
+<body>
+<div id="root">
+<div id="pane-canvas">
+<div class="pane-header">Annotated View<span class="badge" id="badge-img">--</span></div>
+<div id="canvas-wrap">
+<div id="canvas-stack">
+<canvas id="c-base"></canvas>
+<canvas id="c-overlay"></canvas>
+</div>
+<div class="canvas-status" id="canvas-status">no frame</div>
+</div>
+</div>
+<div id="gutter-v"></div>
+<div id="pane-vlm">
+<div class="pane-header">VLM Output<span class="badge" id="badge-turn">turn 0</span></div>
+<div class="pane-body"><div id="vlm-output">Waiting...</div></div>
+</div>
+<div id="cross"></div>
+<div id="gutter-h"></div>
+<div id="pane-log">
+<div class="pane-header">Event Log<span class="badge" id="badge-phase">init</span></div>
+<div class="pane-body"><ul id="log-list"></ul></div>
+</div>
+</div>
+<div id="statusbar">
+<div class="sb-item">Franz</div>
+<div class="sb-item">phase: <span class="sb-phase" id="sb-phase">--</span></div>
+<div class="sb-item">turn: <span id="sb-turn">0</span></div>
+<div class="sb-item">seq: <span id="sb-seq">--</span></div>
+<div class="sb-item" id="sb-error" style="color:var(--err);display:none"></div>
+</div>
+<script type="module">
+'use strict';
+
+const NORM = 1000;
+const POLL_MS = 400;
+const MAX_LOG = 200;
+
+const logList = document.getElementById('log-list');
+const uiLog = (message, level = 'info') => {
+    const li = document.createElement('li');
+    li.className = level;
+    const t = document.createElement('time');
+    t.textContent = new Date().toLocaleTimeString('en-GB', {hour12: false});
+    li.appendChild(t);
+    li.appendChild(document.createTextNode(message));
+    logList.prepend(li);
+    while (logList.children.length > MAX_LOG) logList.removeChild(logList.lastChild);
+};
+
+const rootEl = document.getElementById('root');
+let splitX = parseFloat(localStorage.getItem('fsx') || '62');
+let splitY = parseFloat(localStorage.getItem('fsy') || '55');
+const applyLayout = () => {
+    rootEl.style.gridTemplateColumns = `${splitX}% 4px 1fr`;
+    rootEl.style.gridTemplateRows = `${splitY}% 4px 1fr`;
+};
+applyLayout();
+
+const dragger = (handler) => (ev) => {
+    ev.preventDefault();
+    const onMove = (me) => handler(me);
+    const onUp = () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+};
+document.getElementById('gutter-v').addEventListener('mousedown', dragger((ev) => {
+    splitX = Math.max(15, Math.min(85, (ev.clientX / innerWidth) * 100));
+    localStorage.setItem('fsx', splitX); applyLayout(); fitCanvas();
+}));
+document.getElementById('gutter-h').addEventListener('mousedown', dragger((ev) => {
+    splitY = Math.max(15, Math.min(85, (ev.clientY / innerHeight) * 100));
+    localStorage.setItem('fsy', splitY); applyLayout(); fitCanvas();
+}));
+document.getElementById('cross').addEventListener('mousedown', dragger((ev) => {
+    splitX = Math.max(15, Math.min(85, (ev.clientX / innerWidth) * 100));
+    splitY = Math.max(15, Math.min(85, (ev.clientY / innerHeight) * 100));
+    localStorage.setItem('fsx', splitX); localStorage.setItem('fsy', splitY); applyLayout(); fitCanvas();
+}));
+
+const cBase = document.getElementById('c-base');
+const cOverlay = document.getElementById('c-overlay');
+const canvasStack = document.getElementById('canvas-stack');
+const canvasWrap = document.getElementById('canvas-wrap');
+const ctxBase = cBase.getContext('2d');
+const ctxOvl = cOverlay.getContext('2d');
+
+let canvasW = 0;
+let canvasH = 0;
+const pxN = (v) => (Number(v) || 0) * canvasW / NORM;
+const pyN = (v) => (Number(v) || 0) * canvasH / NORM;
+
+const resizeCanvases = (w, h) => {
+    if (canvasW === w && canvasH === h) return;
+    canvasW = w;
+    canvasH = h;
+    cBase.width = w; cBase.height = h;
+    cOverlay.width = w; cOverlay.height = h;
+    canvasStack.style.width = `${w}px`;
+    canvasStack.style.height = `${h}px`;
+};
+
+const fitCanvas = () => {
+    if (!canvasW || !canvasH) return;
+    const wW = canvasWrap.clientWidth - 4;
+    const wH = canvasWrap.clientHeight - 4;
+    const s = Math.min(wW / canvasW, wH / canvasH, 1);
+    const dW = Math.round(canvasW * s);
+    const dH = Math.round(canvasH * s);
+    canvasStack.style.width = `${dW}px`;
+    canvasStack.style.height = `${dH}px`;
+    cBase.style.width = `${dW}px`; cBase.style.height = `${dH}px`;
+    cOverlay.style.width = `${dW}px`; cOverlay.style.height = `${dH}px`;
+};
+window.addEventListener('resize', fitCanvas);
+
+const drawPolygon = (ctx, ov) => {
+    const pts = (ov.points || []).map((p) => [pxN(p[0]), pyN(p[1])]);
+    if (!pts.length) return;
+    const op = Number(ov.opacity ?? 1);
+    if (op < 0.02) return;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, op));
+    if (ov.glow) { ctx.shadowColor = ov.stroke || '#00eeff'; ctx.shadowBlur = 12; }
+    if (pts.length > 1) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+        if (ov.closed) ctx.closePath();
+        if (ov.fill) { ctx.fillStyle = ov.fill; ctx.fill(); }
+        if (ov.stroke) {
+            ctx.strokeStyle = ov.stroke;
+            ctx.lineWidth = ov.stroke_width || 1;
+            ctx.setLineDash(ov.dash || []);
+            ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+            ctx.stroke();
+        }
+    }
+    ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0;
+    if (ov.label) {
+        const ls = ov.label_style || {};
+        const lp = ov.label_position || (pts.length > 0 ? pts[0] : [0, 0]);
+        const lx = pxN(lp[0]);
+        const ly = pyN(lp[1]);
+        const fs = ls.font_size || 10;
+        const pd = 4;
+        const ta = ls.align || 'left';
+        ctx.font = `bold ${fs}px system-ui,sans-serif`;
+        ctx.textBaseline = 'top';
+        ctx.textAlign = ta;
+        if (ls.bg) {
+            const tw = Math.ceil(ctx.measureText(ov.label).width) + pd * 2;
+            const th = fs + pd * 2;
+            let bx = ta === 'center' ? lx - tw / 2 : ta === 'right' ? lx - tw : lx;
+            bx = Math.max(0, Math.min(canvasW - tw, bx));
+            const by = Math.max(0, Math.min(canvasH - th, ly));
+            ctx.fillStyle = ls.bg;
+            ctx.globalAlpha = Math.max(0, Math.min(1, op * 0.7));
+            ctx.fillRect(bx, by, tw, th);
+            ctx.globalAlpha = Math.max(0, Math.min(1, op));
+            ctx.fillStyle = ls.color || '#ffffff';
+            ctx.fillText(ov.label, ta === 'center' ? lx : ta === 'right' ? lx - pd : bx + pd, by + pd);
+        } else {
+            ctx.fillStyle = ls.color || '#ffffff';
+            ctx.fillText(ov.label, lx, ly);
+        }
+    }
+    ctx.restore();
+};
+
+const renderOverlays = (list) => {
+    ctxOvl.clearRect(0, 0, canvasW, canvasH);
+    const sorted = list.slice().sort((a, b) => (b.age || 0) - (a.age || 0));
+    for (const ov of sorted) drawPolygon(ctxOvl, ov);
+};
+
+const loadBaseImage = (b64) => new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+        resizeCanvases(img.naturalWidth, img.naturalHeight);
+        ctxBase.drawImage(img, 0, 0);
+        fitCanvas();
+        resolve();
+    };
+    img.onerror = reject;
+    img.src = `data:image/png;base64,${b64}`;
+});
+
+const exportAnnotated = async () => {
+    const oc = new OffscreenCanvas(canvasW, canvasH);
+    const octx = oc.getContext('2d');
+    octx.drawImage(cBase, 0, 0);
+    octx.drawImage(cOverlay, 0, 0);
+    const blob = await oc.convertToBlob({type: 'image/png'});
+    const reader = new FileReader();
+    return new Promise((resolve) => {
+        reader.onload = () => resolve(reader.result.split(',')[1]);
+        reader.readAsDataURL(blob);
+    });
+};
+
+const vlmOutput = document.getElementById('vlm-output');
+const escHtml = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+const renderDisplay = (d) => {
+    if (!d || typeof d !== 'object') { vlmOutput.textContent = String(d || ''); return; }
+    const txt = d.text || '';
+    const acts = d.actions || [];
+    const pe = d.parse_error || '';
+    let h = `<div style="color:var(--text-mid);white-space:pre-wrap;word-break:break-word;margin-bottom:8px">${escHtml(txt)}</div>`;
+    if (pe) h += `<div style="color:var(--err);font-size:11px;margin-bottom:6px">Parse error: ${escHtml(pe)}</div>`;
+    if (acts.length) {
+        h += `<div style="font-weight:700;font-size:11px;text-transform:uppercase;letter-spacing:.04em;margin:6px 0 2px;color:var(--accent2)">Actions (${acts.length})</div>`;
+        h += '<ul style="margin:0;padding:0 0 0 4px;list-style:none">';
+        for (const a of acts) {
+            const c = a.bbox_2d || [];
+            const p = a.params ? ` ${escHtml(String(a.params))}` : '';
+            h += `<li style="color:#ffd080;padding:1px 0;font-size:11px">${escHtml(a.type || '')} [${c.join(', ')}]${p}</li>`;
+        }
+        h += '</ul>';
+    }
+    vlmOutput.innerHTML = h;
+};
+
+const updateStatusBar = (st) => {
+    document.getElementById('sb-phase').textContent = st.phase || '--';
+    document.getElementById('sb-turn').textContent = st.turn || 0;
+    document.getElementById('sb-seq').textContent = st.pending_seq || '--';
+    const errEl = document.getElementById('sb-error');
+    if (st.error) { errEl.style.display = ''; errEl.textContent = `err: ${st.error}`; }
+    else { errEl.style.display = 'none'; }
+    const bp = document.getElementById('badge-phase');
+    bp.textContent = st.phase || '--';
+    bp.className = st.phase === 'error' ? 'badge err' : st.phase === 'calling_vlm' ? 'badge ok' : 'badge warn';
+    document.getElementById('badge-turn').textContent = `turn ${st.turn || 0}`;
+    document.getElementById('canvas-status').textContent = canvasW ? `${canvasW}x${canvasH}` : 'no frame';
+};
+
+let lastMsgId = -1;
+let lastPendingSeq = -1;
+let isBusy = false;
+
+const postAnnotated = async (seqNum, b64) => {
+    try {
+        const resp = await fetch('/annotated', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({seq: seqNum, image_b64: b64})
+        });
+        const result = await resp.json();
+        uiLog(`/annotated seq=${seqNum} ok=${result.ok}`, result.ok ? 'ok' : 'error');
+        return result.ok;
+    } catch (err) {
+        uiLog(`/annotated fail: ${err}`, 'error');
+        return false;
+    }
+};
+
+const fetchFrame = async () => {
+    try {
+        const resp = await fetch('/frame');
+        return resp.ok ? await resp.json() : null;
+    } catch {
+        return null;
+    }
+};
+
+const handleFrame = async (state) => {
+    if (isBusy) return;
+    isBusy = true;
+    try {
+        const seqNum = state.pending_seq;
+        const frameData = await fetchFrame();
+        if (!frameData?.raw_b64 || frameData.raw_b64.length < 100) {
+            uiLog('frame fetch fail', 'error');
+            return;
+        }
+        document.getElementById('badge-img').textContent = `seq ${seqNum}`;
+        document.getElementById('badge-img').className = 'badge warn';
+        await loadBaseImage(frameData.raw_b64);
+        renderOverlays(frameData.overlays || []);
+        if (state.display) renderDisplay(state.display);
+        const annB64 = await exportAnnotated();
+        uiLog(`exported ann len=${annB64.length}`, 'ok');
+        const success = await postAnnotated(seqNum, annB64);
+        document.getElementById('badge-img').textContent = success ? `seq ${seqNum} ok` : `seq ${seqNum} fail`;
+        document.getElementById('badge-img').className = success ? 'badge ok' : 'badge err';
+    } catch (err) {
+        uiLog(`frame err: ${err}`, 'error');
+    } finally {
+        isBusy = false;
+    }
+};
+
+const poll = async () => {
+    try {
+        const resp = await fetch('/state');
+        if (!resp.ok) { uiLog(`/state ${resp.status}`, 'warn'); return; }
+        const state = await resp.json();
+        updateStatusBar(state);
+        if (state.msg_id !== lastMsgId && state.display) {
+            lastMsgId = state.msg_id;
+            renderDisplay(state.display);
+        }
+        if (state.phase === 'annotating' && state.pending_seq > 0 && state.pending_seq !== lastPendingSeq) {
+            lastPendingSeq = state.pending_seq;
+            await handleFrame(state);
+        }
+    } catch (err) {
+        uiLog(`poll: ${err}`, 'warn');
+    }
+};
+setInterval(poll, POLL_MS);
+
+uiLog('Franz panel starting');
+</script>
+</body>
+</html>
